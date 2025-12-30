@@ -1,0 +1,7 @@
+.tmp/
+.huggingface_cache/
+__pycache__/
+.venv/
+llm-env/
+llm-wynton/
+data/

@@ -69,7 +69,7 @@ PROMPT_WITH_INPUT = (
     "## Inputs:\n"
     "{input}\n"
     "## Task:\n"
-    "Based on the above encounters, predict the ICD-10 codes for the next encounter date."
+    "Based on the above encounters, predict the ICD-10 codes for the next year, separated by comma, for that patient."
     "Provide your answer as a list of ICD-10 codes only, without dates or any additional text.\n"
     "## Response:\n"
 )  # Prompt template when there is an input
@@ -83,10 +83,10 @@ PROMPT_WITH_INPUT_AND_EXAMPLES = (
     "## Examples:\n"
     "{examples}\n\n"
     "Now, based on the above examples, predict the ICD-10 codes for the next encounter date given the following input:\n"
-    "## Inputs:\n"
+    "## Inputs:\n" 
     "{input}\n"
     "## Task:\n"
-    "Based on the above encounters, predict the ICD-10 codes for the next encounter date."
+    "Based on the above encounters, predict the ICD-10 codes, separated by comma, for the next year for that patient."
     "Provide your answer as a list of ICD-10 codes only, without dates or any additional text.\n"
     "## Response:\n"
 )  # Prompt template when there is an input and examples
@@ -139,7 +139,7 @@ class UCSF_ICD_Sequence_DataReader(torch.utils.data.Dataset):
         self.few_shot_examples_str = few_shot_examples_str
 
         input_sequences_str = [ ','.join([f"{date}:{code}" for date, code in seq]) for seq in self.input_sequences.values()]
-        label_sequences_str = [ ','.join([f"{date}:{code}" for date, code in seq]) for seq in self.label_sequences.values()]
+        label_sequences_str = [ ','.join([f"{code}" for date, code in seq]) for seq in self.label_sequences.values()]
 
         if len(self.few_shot_examples_str) > 0:
             inputs = [PROMPT_WITH_INPUT_AND_EXAMPLES.format(examples=self.few_shot_examples_str, input=input_seq) for input_seq in input_sequences_str]
@@ -158,8 +158,7 @@ class UCSF_ICD_Sequence_DataReader(torch.utils.data.Dataset):
                 if inputLen < len(self.labels[idx]):
                     label[:inputLen] = -100 # Any negative value will be ignored by the loss function.
                 else:
-                    # raise ValueError("The input length is longer than the label length. This should not happen.") # Safe guard for debugging.
-                    pass # TODO: AB: disable this and raise an error instead.
+                    raise ValueError("The input length is longer than the label length. This should not happen.") # Safe guard for debugging.
         else:
             self.input_ids = tokenize_function(inputs, tokenizer, config)["input_ids"]
             self.labels = tokenize_function(labels, tokenizer, config)["labels"]
@@ -206,7 +205,7 @@ def create_datasets(config):
     train_sequences = ucsf_ICD_reader.transform_all_patients_encounters_to_sequences(ucsf_ICD_reader.train_parquet_file_full_paths, post_processing=True, limit_num_entires=config.num_training_examples, load_saved=True, load_saved_set_name='train')
 
     train_input_sequences, train_label_sequences = ucsf_ICD_reader.split_all_patients_sequences_into_input_and_label(
-        train_sequences, label_encounter_idx=-1
+        train_sequences, min_encounter_years_in_input_seq=config.min_encounter_years_in_input_seq, num_years_to_predict_in_output_seq=config.num_years_to_predict_in_output_seq
     )
 
     train_dataset = UCSF_ICD_Sequence_DataReader(
@@ -214,14 +213,14 @@ def create_datasets(config):
         label_sequences=train_label_sequences,
         tokenizer=tokenizer,
         config=config,
-        few_shot_examples_str="",
+        few_shot_examples_str="", 
         dataset_name="train"
     )
 
     val_sequences = ucsf_ICD_reader.transform_all_patients_encounters_to_sequences(ucsf_ICD_reader.validation_parquet_file_full_paths, post_processing=True, limit_num_entires=config.num_validation_examples, load_saved=True, load_saved_set_name='validation')
 
     val_input_sequences, val_label_sequences = ucsf_ICD_reader.split_all_patients_sequences_into_input_and_label(
-        val_sequences, label_encounter_idx=-1
+        val_sequences, min_encounter_years_in_input_seq=config.min_encounter_years_in_input_seq, num_years_to_predict_in_output_seq=config.num_years_to_predict_in_output_seq
     )
 
     val_dataset = UCSF_ICD_Sequence_DataReader(
@@ -236,7 +235,7 @@ def create_datasets(config):
     test_sequences = ucsf_ICD_reader.transform_all_patients_encounters_to_sequences(ucsf_ICD_reader.test_parquet_file_full_paths, post_processing=True, limit_num_entires=config.num_test_examples, load_saved=True, load_saved_set_name='test')
 
     test_input_sequences, test_label_sequences = ucsf_ICD_reader.split_all_patients_sequences_into_input_and_label(
-        test_sequences, label_encounter_idx=-1
+        test_sequences, min_encounter_years_in_input_seq=config.min_encounter_years_in_input_seq, num_years_to_predict_in_output_seq=config.num_years_to_predict_in_output_seq
     )
 
     test_dataset = UCSF_ICD_Sequence_DataReader(
@@ -254,7 +253,8 @@ def print_examples_from_dataset(dataset: UCSF_ICD_Sequence_DataReader, tokenizer
     print(f"\n--- {dataset_name} Dataset Examples ---")
     for i in range(min(num_examples, len(dataset.input_ids))):
         input_text = tokenizer.decode(dataset.input_ids[i], skip_special_tokens=True)
-        label_text = tokenizer.decode(dataset.labels[i], skip_special_tokens=True)
+        non_zero_labels = dataset.labels[i][dataset.labels[i] != -100]
+        label_text = tokenizer.decode(non_zero_labels, skip_special_tokens=True)
         print(f"\nExample {i+1}:")
         print(f"Input: {input_text}")
         print(f"Label: {label_text}")
@@ -440,7 +440,7 @@ def fine_tune_model(model, train_dataset, val_dataset, data_collator, tokenizer,
     script_dir = os.path.dirname(os.path.abspath(__file__)) # Get the directory of the script
     important_checkpoints_dir = os.path.join(script_dir, "important-checkpoints")
     os.makedirs(important_checkpoints_dir, exist_ok=True)
-    checkpoint_name = f"client{config.current_client_id}-checkpoint-{lowest_evaluation_checkpoint}"
+    checkpoint_name = f"client1-checkpoint-{lowest_evaluation_checkpoint}"
     best_checkpoint_path = os.path.join(important_checkpoints_dir, checkpoint_name)
     source_checkpoint_path = os.path.join(config.models_output_dir, f"checkpoint-{lowest_evaluation_checkpoint}")
     # If best_checkpoint_path exists, remove it
@@ -450,7 +450,7 @@ def fine_tune_model(model, train_dataset, val_dataset, data_collator, tokenizer,
     shutil.copytree(source_checkpoint_path, best_checkpoint_path)
     print(f"Lowest evaluation checkpoint saved to {best_checkpoint_path}")
 
-    last_checkpoint_name = f"client{config.current_client_id}-checkpoint-{last_checkpoint_num}"
+    last_checkpoint_name = f"client1-checkpoint-{last_checkpoint_num}"
     last_checkpoint_path = os.path.join(important_checkpoints_dir, last_checkpoint_name)
     source_checkpoint_path = os.path.join(config.models_output_dir, f"checkpoint-{last_checkpoint_num}")
     # If last_checkpoint_path exists, remove it
@@ -461,6 +461,47 @@ def fine_tune_model(model, train_dataset, val_dataset, data_collator, tokenizer,
     print(f"Last checkpoint saved to {last_checkpoint_path}")
 
     return trainer, best_checkpoint_path, last_checkpoint_path
+
+def print_dataset_statistics(set_name, tokenizer, tokenized_dataset, sequence_length, models_output_dir):
+    decoded_notes = [tokenizer.decode(tokenized_example["input_ids"], skip_special_tokens=True) for tokenized_example in tokenized_dataset]
+    notes_lengths = [len(note.split()) for note in decoded_notes]
+    tokens_lengths = [len(tokenized_example["input_ids"]) for tokenized_example in tokenized_dataset]
+    decoded_dataset = [tokenizer.decode(tokenized_example["input_ids"], skip_special_tokens=True) for tokenized_example in tokenized_dataset]
+    max_length_notes = max(notes_lengths)
+    min_length_notes = min(notes_lengths)
+    total_num_notes = len(decoded_dataset)
+    avg_length_notes = sum(notes_lengths) / len(decoded_dataset)
+    max_length_tokens = max(tokens_lengths)
+    min_length_tokens = min(tokens_lengths)
+    total_num_tokens = sum(tokens_lengths)
+    avg_length_tokens = total_num_tokens / len(decoded_dataset)
+    num_notes_with_length_greater_than_sequence_length = sum([1 for length in notes_lengths if length > sequence_length])
+    num_notes_with_num_tokens_greater_than_sequence_length = sum([1 for length in tokens_lengths if length > sequence_length])
+
+    print(f"Statistics for the {set_name} dataset:")
+    print(f"\tNumber of examples: {len(decoded_dataset)}")
+    print(f"\tMaximum length (words) of the discharge notes: {max_length_notes}")
+    print(f"\tMinimum length (words) of the discharge notes: {min_length_notes}")
+    print(f"\tAverage length (words) of the discharge notes: {avg_length_notes}")
+    print(f"\tNumber of discharge notes with length greater than the sequence length ({sequence_length}): {num_notes_with_length_greater_than_sequence_length}/{len(decoded_dataset)} ({(100 * num_notes_with_length_greater_than_sequence_length / len(decoded_dataset)):.2f}%)")
+    print(f"\tMaximum length (tokens) of the discharge notes: {max_length_tokens}")
+    print(f"\tMinimum length (tokens) of the discharge notes: {min_length_tokens}")
+    print(f"\tAverage length (tokens) of the discharge notes: {avg_length_tokens:.2f}")
+    print(f"\tNumber of discharge notes with number of tokens greater than the sequence length ({sequence_length}): {num_notes_with_num_tokens_greater_than_sequence_length}/{len(decoded_dataset)} ({( 100 * num_notes_with_num_tokens_greater_than_sequence_length / len(decoded_dataset)):.2f}%)")
+    print(f"\tTotal number of tokens in the discharge notes: {format_number_of_tokens(total_num_tokens)}")
+
+    # plot_text_length_histogram(set_name, tokenized_dataset, decoded_dataset, models_output_dir)
+
+def format_number_of_tokens(number_of_tokens):
+    """The function formats the number of tokens to be more readable. It converts it to a number of billions, millions, or thousands."""
+    if number_of_tokens >= 1e9:
+        return str(round(number_of_tokens / 1e9, 2)) + "B"
+    elif number_of_tokens >= 1e6:
+        return str(round(number_of_tokens / 1e6, 2)) + "M"
+    elif number_of_tokens >= 1e3:
+        return str(round(number_of_tokens / 1e3, 2)) + "K"
+    else:
+        return str(number_of_tokens)
 
 
 def main():
@@ -474,6 +515,10 @@ def main():
     )
 
     train_dataset, val_dataset, test_dataset, tokenizer = create_datasets(config)
+
+    print_dataset_statistics("train", tokenizer, train_dataset, config.sequence_length, config.models_output_dir)
+    print_dataset_statistics("validation", tokenizer, val_dataset, config.sequence_length, config.models_output_dir)
+    print_dataset_statistics("test", tokenizer, test_dataset, config.sequence_length, config.models_output_dir)
 
     print_examples_from_dataset(train_dataset, tokenizer, num_examples=3, dataset_name="Training")
     print_examples_from_dataset(val_dataset, tokenizer, num_examples=3, dataset_name="Validation")

@@ -132,58 +132,74 @@ class UCSF_ICD_DataReader:
                     if icd10_code_value is not None and icd10_code_value != 0:
                         sequence.append((diagnosis_date, icd10_code))
         if post_processing:
-            # Post-processing to repeat ICD10 codes from previous encounter date if they do not appear on the current date
+            # Post-processing to keep the ICD10 code on the first appearance only and remove duplicates for the future dates. This ensures that an ICD10 code appears only once in the sequence at its first occurrence date.
             processed_sequence = []
-            last_icd10_codes = set()
-            last_diagnosis_date = None
+            seen_icd10_codes = set()
             for diagnosis_date, icd10_code in sequence:
-                if last_diagnosis_date is not None and diagnosis_date != last_diagnosis_date:
-                    # Add missing ICD10 codes from the last encounter date
-                    for code in last_icd10_codes:
-                        if (last_diagnosis_date, code) not in processed_sequence:
-                            processed_sequence.append((last_diagnosis_date, code))
-                processed_sequence.append((diagnosis_date, icd10_code))
-                last_icd10_codes.add(icd10_code)
-                last_diagnosis_date = diagnosis_date
-            # AB: If the following code is commented so that we do not repeat the last encounter's ICD10 codes again at the end of the sequence. As the final sequence is considered as the LLM labels to predict.
-            # Add remaining ICD10 codes from the last encounter date
-            for code in last_icd10_codes:
-                if (last_diagnosis_date, code) not in processed_sequence:
-                    processed_sequence.append((last_diagnosis_date, code))
+                if icd10_code not in seen_icd10_codes:
+                    processed_sequence.append((diagnosis_date, icd10_code))
+                    seen_icd10_codes.add(icd10_code)
             sequence = processed_sequence
         return sequence
     
-    def split_all_patients_sequences_into_input_and_label(self, patient_id_to_sequences: Dict[str, List[Tuple[datetime, str]]], label_encounter_idx=-1) -> Tuple[Dict[str, List[Tuple[datetime, str]]], Dict[str, List[Tuple[datetime, str]]]]:
+    def split_all_patients_sequences_into_input_and_label(self, patient_id_to_sequences: Dict[str, List[Tuple[datetime, str]]], min_encounter_years_in_input_seq: int=2, num_years_to_predict_in_output_seq: int=1) -> Tuple[Dict[str, List[Tuple[datetime, str]]], Dict[str, List[Tuple[datetime, str]]]]:
         patient_id_to_input_sequences = {}
         patient_id_to_label_sequences = {}
         for patient_id, sequence in patient_id_to_sequences.items():
-            input_sequence, label_sequence = self.split_sequence_into_input_and_label(sequence, label_encounter_idx=label_encounter_idx)
-            if len(input_sequence) == 0 or len(label_sequence) == 0:
-                continue # Skip patients with empty input or label sequences
-            patient_id_to_input_sequences[patient_id] = input_sequence
-            patient_id_to_label_sequences[patient_id] = label_sequence
+            num_encounter_years = self.get_num_encounter_years_in_sequence(sequence)
+            for idx, a_year in enumerate(range(min_encounter_years_in_input_seq, num_encounter_years - num_years_to_predict_in_output_seq + 1)):
+                num_years_included_in_input = a_year
+                num_years_to_predict_in_labels = num_years_to_predict_in_output_seq
+                if num_encounter_years < (num_years_included_in_input + num_years_to_predict_in_output_seq):
+                    continue # Skip patients with insufficient encounter years
+                input_sequence, label_sequence = self.split_sequence_into_input_and_label(
+                    sequence,
+                    num_years_included_in_input=num_years_included_in_input,
+                    num_years_to_predict_in_labels=num_years_to_predict_in_labels
+                )
+                if len(input_sequence) == 0 or len(label_sequence) == 0:
+                    raise ValueError(f"Input or label sequence is empty for patient {patient_id} when splitting with {num_years_included_in_input} years in input and {num_years_to_predict_in_labels} years in labels.")
+                a_key = f"{patient_id}_{idx}"
+                patient_id_to_input_sequences[a_key] = input_sequence
+                patient_id_to_label_sequences[a_key] = label_sequence
         return patient_id_to_input_sequences, patient_id_to_label_sequences
     
+    def get_num_encounter_years_in_sequence(self, sequence: list) -> int:
+        """This function returns the number of unique years in the sequence."""
+        if len(sequence) == 0:
+            return 0
+        years = set()
+        for diagnosis_date, icd10_code in sequence:
+            years.add(diagnosis_date.year)
+        return len(years)
+    
     @staticmethod
-    def split_sequence_into_input_and_label(sequence: list, label_encounter_idx=-1) -> Tuple[List[Tuple[datetime, str]], List[Tuple[datetime, str]]]:
+    def split_sequence_into_input_and_label(sequence: list, num_years_included_in_input: int, num_years_to_predict_in_labels: int) -> Tuple[List[Tuple[datetime, str]], List[Tuple[datetime, str]]]:
         """This function splits the sequence into input and label strings for the LLM prompt."""
-        # All the encounters until the label_encounter_idx (not inclusive) are considered as input. label_encounter_idx default value is -1, which means the last encounter is the label. If the label encounter index is -2, then the last encounter is not included in both the input and the label.
-        # Find the index of the encounter to split the sequence
-        encounter_dates = []
+        if len(sequence) == 0:
+            return [], []
+        # Get unique years in the sequence
+        unique_years = set()
         for diagnosis_date, icd10_code in sequence:
-            if diagnosis_date not in encounter_dates:
-                encounter_dates.append(diagnosis_date)
-        if label_encounter_idx < -len(encounter_dates) or label_encounter_idx >= len(encounter_dates):
-            raise ValueError(f"label_encounter_idx {label_encounter_idx} is out of range for the sequence with {len(encounter_dates)} encounters.")
-        split_encounter_date = encounter_dates[label_encounter_idx]
-        input_sequence = []
-        label_sequence = []
-        for diagnosis_date, icd10_code in sequence:
-            if diagnosis_date < split_encounter_date:
-                input_sequence.append((diagnosis_date, icd10_code))
-            elif diagnosis_date == split_encounter_date:
-                label_sequence.append((diagnosis_date, icd10_code))
+            unique_years.add(diagnosis_date.year)
+        unique_years = sorted(list(unique_years))
+        if len(unique_years) < (num_years_included_in_input + num_years_to_predict_in_labels):
+            return [], [] # Not enough years to split
+        input_end_year = unique_years[num_years_included_in_input - 1] # inclusive
+        label_start_year = unique_years[num_years_included_in_input] # inclusive
+        label_end_year = unique_years[num_years_included_in_input + num_years_to_predict_in_labels - 1] # inclusive
+        input_sequence = [
+            (diagnosis_date, icd10_code)
+            for diagnosis_date, icd10_code in sequence
+            if diagnosis_date.year <= input_end_year
+        ]
+        label_sequence = [
+            (diagnosis_date, icd10_code)
+            for diagnosis_date, icd10_code in sequence
+            if label_start_year <= diagnosis_date.year <= label_end_year
+        ]
         return input_sequence, label_sequence
+        
         
     
     def print_patient_encounter_sequence(self, sequence: list, patient_id: str):
@@ -299,7 +315,16 @@ if __name__ == "__main__":
     print("With Post-Processing:")
     icd10_sequence_list = ucsf_ICD_reader.transform_encounters_to_sequence_format(patient_encounters_df, post_processing=True)
     ucsf_ICD_reader.print_patient_encounter_sequence(icd10_sequence_list, patient_id_to_check)
-    input_sequence, label_sequence = ucsf_ICD_reader.split_sequence_into_input_and_label(icd10_sequence_list, label_encounter_idx=-1)
+
+    print("Splitting into Input and Label Sequences when including 1 year in input and predicting 1 year in labels:")
+    input_sequence, label_sequence = ucsf_ICD_reader.split_sequence_into_input_and_label(icd10_sequence_list, num_years_included_in_input=1, num_years_to_predict_in_labels=1)
+    print("Input Sequence:")
+    ucsf_ICD_reader.print_patient_encounter_sequence(input_sequence, patient_id_to_check)
+    print("Label Sequence:")
+    ucsf_ICD_reader.print_patient_encounter_sequence(label_sequence, patient_id_to_check)
+
+    print("Splitting into Input and Label Sequences when including 2 years in input and predicting 1 year in labels:")
+    input_sequence, label_sequence = ucsf_ICD_reader.split_sequence_into_input_and_label(icd10_sequence_list, num_years_included_in_input=2, num_years_to_predict_in_labels=1)
     print("Input Sequence:")
     ucsf_ICD_reader.print_patient_encounter_sequence(input_sequence, patient_id_to_check)
     print("Label Sequence:")
